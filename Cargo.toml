@@ -1,0 +1,13 @@
+[package]
+name = "compare_mtx"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "compare_mtx"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+rayon = "1"
+regex = "1"
