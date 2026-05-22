@@ -86,22 +86,6 @@ fn make_index(names: &[String]) -> HashMap<&str, usize> {
 
 // ── Sibling-file discovery ────────────────────────────────────────────────────
 
-/// Given a matrix path, locate barcodes and features files next to it.
-fn find_sibling(matrix: &Path, names: &[&str]) -> PathBuf {
-    let dir = matrix.parent().unwrap_or_else(|| Path::new("."));
-    for name in names {
-        let p = dir.join(name);
-        if let Ok(r) = resolve_opt(&p) {
-            return r;
-        }
-    }
-    panic!(
-        "cannot find any of {:?} next to {}",
-        names,
-        matrix.display()
-    );
-}
-
 fn resolve_opt(base: &Path) -> Result<PathBuf, ()> {
     if base.exists() {
         return Ok(base.to_path_buf());
@@ -113,6 +97,75 @@ fn resolve_opt(base: &Path) -> Result<PathBuf, ()> {
     Err(())
 }
 
+/// Derive the non-MTX stem from a matrix path (strips .gz then .mtx).
+fn mtx_stem(matrix: &Path) -> String {
+    let filename = matrix.file_name().unwrap_or_default().to_string_lossy();
+    let s = filename.strip_suffix(".gz").unwrap_or(&filename);
+    let s = s.strip_suffix(".mtx").unwrap_or(s);
+    s.to_owned()
+}
+
+/// Locate a companion file next to the matrix.
+/// Tries (in order): manual override, prefixed names (stem + "_" + name), plain names.
+fn find_sibling(matrix: &Path, canonical_names: &[&str], override_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_path {
+        return resolve_opt(p)
+            .unwrap_or_else(|_| panic!("specified file not found: {}", p.display()));
+    }
+
+    let dir = matrix.parent().unwrap_or_else(|| Path::new("."));
+    let stem = mtx_stem(matrix);
+
+    // Try prefixed variants first (e.g. sample_barcodes.tsv when stem=sample_matrix)
+    if !stem.is_empty() {
+        for name in canonical_names {
+            let p = dir.join(format!("{stem}_{name}"));
+            if let Ok(r) = resolve_opt(&p) {
+                return r;
+            }
+        }
+    }
+
+    // Fall back to plain names
+    for name in canonical_names {
+        let p = dir.join(name);
+        if let Ok(r) = resolve_opt(&p) {
+            return r;
+        }
+    }
+
+    panic!(
+        "cannot find any of {:?} (also tried with prefix '{stem}_') next to {}",
+        canonical_names,
+        matrix.display()
+    );
+}
+
+/// Resolve and validate all three paths for a matrix bundle, failing early.
+struct MatrixPaths {
+    mtx: PathBuf,
+    barcodes: PathBuf,
+    features: PathBuf,
+}
+
+impl MatrixPaths {
+    fn resolve(
+        matrix: &Path,
+        barcodes_override: Option<&Path>,
+        features_override: Option<&Path>,
+    ) -> Self {
+        let mtx = resolve_opt(matrix)
+            .unwrap_or_else(|_| panic!("matrix file not found: {}", matrix.display()));
+        let barcodes = find_sibling(&mtx, &["barcodes.tsv", "barcodes.txt"], barcodes_override);
+        let features = find_sibling(
+            &mtx,
+            &["features.tsv", "features.txt", "genes.tsv"],
+            features_override,
+        );
+        Self { mtx, barcodes, features }
+    }
+}
+
 // ── Matrix bundle ─────────────────────────────────────────────────────────────
 
 struct Matrix {
@@ -122,14 +175,10 @@ struct Matrix {
 }
 
 impl Matrix {
-    fn load(_label: &str, matrix_path: &Path, barcode_regex: Option<&Regex>) -> Self {
-        let barcodes_path = find_sibling(matrix_path, &["barcodes.tsv", "barcodes.txt"]);
-        let features_path =
-            find_sibling(matrix_path, &["features.tsv", "features.txt", "genes.tsv"]);
-
-        let barcodes = read_tsv_col0(&barcodes_path, barcode_regex);
-        let features = read_features(&features_path);
-        let (_, _, entries) = parse_mtx(matrix_path);
+    fn load(paths: &MatrixPaths, barcode_regex: Option<&Regex>) -> Self {
+        let barcodes = read_tsv_col0(&paths.barcodes, barcode_regex);
+        let features = read_features(&paths.features);
+        let (_, _, entries) = parse_mtx(&paths.mtx);
 
         Self {
             features,
@@ -160,17 +209,28 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <matrix_A.mtx[.gz]> <matrix_B.mtx[.gz]> \
-             [--strip-a <regex>] [--strip-b <regex>]",
+            "Usage: {} <matrix_A.mtx[.gz]> <matrix_B.mtx[.gz]> [OPTIONS]",
             args[0]
         );
-        eprintln!("  barcodes.tsv(.gz) / features.tsv(.gz) are auto-discovered next to each MTX.");
-        eprintln!("  --strip-a / --strip-b: regex whose matches are deleted from barcodes (e.g. '-1$')");
+        eprintln!("  barcodes/features are auto-discovered: first with the MTX stem as prefix,");
+        eprintln!("  then as plain barcodes.tsv / features.tsv (+ .gz variants) in the same dir.");
+        eprintln!("Options:");
+        eprintln!("  --strip-a <regex>      strip regex from barcodes in A (e.g. '-1$')");
+        eprintln!("  --strip-b <regex>      strip regex from barcodes in B");
+        eprintln!("  --barcodes-a <file>    override barcodes file for A");
+        eprintln!("  --features-a <file>    override features file for A");
+        eprintln!("  --barcodes-b <file>    override barcodes file for B");
+        eprintln!("  --features-b <file>    override features file for B");
         std::process::exit(1);
     }
 
     let mut strip_a: Option<Regex> = None;
     let mut strip_b: Option<Regex> = None;
+    let mut barcodes_a: Option<PathBuf> = None;
+    let mut features_a: Option<PathBuf> = None;
+    let mut barcodes_b: Option<PathBuf> = None;
+    let mut features_b: Option<PathBuf> = None;
+
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -182,16 +242,29 @@ fn main() {
                 i += 1;
                 strip_b = Some(Regex::new(&args[i]).expect("bad --strip-b regex"));
             }
+            "--barcodes-a" => { i += 1; barcodes_a = Some(PathBuf::from(&args[i])); }
+            "--features-a" => { i += 1; features_a = Some(PathBuf::from(&args[i])); }
+            "--barcodes-b" => { i += 1; barcodes_b = Some(PathBuf::from(&args[i])); }
+            "--features-b" => { i += 1; features_b = Some(PathBuf::from(&args[i])); }
             other => eprintln!("warning: unknown argument {other}"),
         }
         i += 1;
     }
 
-    let path_a = Path::new(&args[1]);
-    let path_b = Path::new(&args[2]);
+    // Resolve all paths before any reading — fail early on missing files.
+    let paths_a = MatrixPaths::resolve(
+        Path::new(&args[1]),
+        barcodes_a.as_deref(),
+        features_a.as_deref(),
+    );
+    let paths_b = MatrixPaths::resolve(
+        Path::new(&args[2]),
+        barcodes_b.as_deref(),
+        features_b.as_deref(),
+    );
 
-    let a = Matrix::load("A", path_a, strip_a.as_ref());
-    let b = Matrix::load("B", path_b, strip_b.as_ref());
+    let a = Matrix::load(&paths_a, strip_a.as_ref());
+    let b = Matrix::load(&paths_b, strip_b.as_ref());
 
     // ── Overview ──────────────────────────────────────────────────────────────
     print_section("Overview");
