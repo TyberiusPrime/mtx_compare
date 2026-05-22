@@ -1,10 +1,10 @@
 [package]
-name = "compare_mtx"
+name = "mtx_compare"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "compare_mtx"
+name = "mtx_compare"
 path = "src/main.rs"
 
 [dependencies]
